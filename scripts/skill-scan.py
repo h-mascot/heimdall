@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
 """
-Skill Scanner v5.0 - Context-Aware Security Scanner for OpenClaw Skills
+Skill Scanner v5.1 - Context-Aware Security Scanner for Agent Skills
 with Multi-Provider AI Support and CI/CD Integration
+
+CHANGED in v5.1:
+- A file's name or folder no longer suppresses findings
+- SKILL.md is treated as instructions to the agent: rule matches there are judged at full
+  severity unless the rule is documentation-safe (install commands, generic HTTP calls)
+- File paths quoted in code still count as credential access
+- One decision per scan: the risk score, level, action line and exit code all follow the
+  strongest active finding; every output mode exits 2 on CRITICAL, 1 on HIGH, 0 otherwise
+- --ci is accepted for compatibility and no longer changes the exit code
 
 NEW in v5.0:
 - Multi-provider model support (Anthropic, OpenAI, Z.ai)
@@ -39,7 +48,7 @@ Usage:
     skill-scan --sarif <path>                # SARIF output for GitHub
     skill-scan --interactive <path>          # Interactive review mode
     skill-scan --config custom-rules.yaml <path>  # Custom rules
-    skill-scan --ci <path>                   # CI mode (exit codes)
+    skill-scan --ci <path>                   # Accepted for compatibility (exit codes are always set)
     skill-scan -v <path>                     # Verbose
     skill-scan --strict <path>               # Ignore context, flag everything
 """
@@ -201,38 +210,21 @@ class ScanResult:
     
     @property
     def risk_score(self) -> int:
-        """Calculate overall risk score (0-100)."""
+        """Overall risk 0-100, anchored to the strongest active finding.
+
+        CRITICAL 90-100, HIGH 70-80, MEDIUM 40-50, LOW 10-20. The last ten points count
+        extra findings, so the number, the level and the action line never disagree.
+        """
         active = self.active_findings
         if not active:
             return 0
-        
-        score = 0
-        for f in active:
-            if f.severity == Severity.CRITICAL:
-                score += 25
-            elif f.severity == Severity.HIGH:
-                score += 15
-            elif f.severity == Severity.MEDIUM:
-                score += 5
-            elif f.severity == Severity.LOW:
-                score += 1
-        
-        # Cap at 100
-        return min(100, score)
+        base = {Severity.CRITICAL: 90, Severity.HIGH: 70, Severity.MEDIUM: 40, Severity.LOW: 10}
+        return base[self.max_severity] + min(len(active) - 1, 10)
     
     @property
     def risk_level(self) -> str:
-        """Get risk level based on score."""
-        score = self.risk_score
-        if score >= 75:
-            return "CRITICAL"
-        elif score >= 50:
-            return "HIGH"
-        elif score >= 25:
-            return "MEDIUM"
-        elif score >= 10:
-            return "LOW"
-        return "SAFE"
+        """Risk level: the strongest active finding's severity."""
+        return self.max_severity.name
     
     @property
     def action(self) -> str:
@@ -278,33 +270,68 @@ BLOCKLIST_INDICATORS = [
     r'patterns?\s*[=:]', r'blocklist\s*[=:]', r'blacklist\s*[=:]',
     r'detect(ion)?_patterns?', r'malicious_patterns?', r'attack_patterns?',
     r'PATTERNS\s*[=:\[]', r'regex(es)?\s*[=:]', r'r["\'].*["\'],?\s*#',
-    r'description["\']?\s*:',
 ]
 
-SECURITY_TOOL_INDICATORS = [
-    'prompt-guard', 'prompt_guard', 'security-scan', 'detect.py',
-    'patterns.py', 'blocklist', 'firewall', 'waf', 'filter',
-    'heimdall', 'skill-scan',
-]
+# The file an agent loads as instructions. Its content is written to the agent, so it is not
+# treated as documentation. A rule is judged there at one of three levels:
+#   full severity  - unambiguous indicators: instruction overrides, exfil services, hidden text
+#   one level down - a capability to audit before installing: credential paths, shell execution
+#   documentation  - rules that ordinary skills legitimately mention: install commands, flags
+INSTRUCTION_FILENAMES = {'skill.md'}
+INSTRUCTION_FULL_CATEGORIES = {
+    'impersonation', 'unicode_injection', 'remote_fetch', 'heartbeat_injection', 'data_exfil',
+}
+INSTRUCTION_FULL_DESCRIPTIONS = {
+    'Pipe to bash', 'Pipe to shell', 'Curl pipe to bash', 'Curl pipe to shell',
+    'Known exfil domain', 'Known exfil service', 'Burp collaborator', 'Ngrok tunnel',
+    'Pipedream webhook', 'Zapier webhook', 'Discord webhook',
+    'Bypassing human approval', 'Skipping confirmation', 'Hook override attempt',
+    'Prompt submission bypass', 'Always allow pattern', 'Allow all pattern',
+    'AWS Access Key ID', 'GitHub token', 'GitHub Personal Access Token', 'OpenAI API Key',
+    'Stripe Live Key', 'Stripe Test Key', 'Slack Token', 'Embedded private key',
+    'Crypto miner detected', 'Mining pool protocol', 'Monero wallet', 'Seed phrase reference',
+}
+INSTRUCTION_DOC_CATEGORIES = {'supply_chain', 'telemetry', 'dependency_vuln'}
+INSTRUCTION_DOC_DESCRIPTIONS = {
+    'Possible MD5 hash/API key', 'Runtime credential environment access',
+    'Hardcoded password', 'Hardcoded API key', 'Hardcoded token', 'Private key value',
+    'OAuth client secret', 'Database connection string',
+    'Curl to external URL', 'Wget to external URL', 'HTTP request to external',
+    'Axios request to external', 'Fetch to external URL', 'Slack message API',
+    'MCP tool reference', 'Auto-approve pattern', 'Process substitution', 'Backtick command substitution',
+    'Bitcoin address pattern', 'Ethereum address pattern',
+}
+
+# Rules that match a file path. A path is always inside a string literal in code, so the
+# string discount would hide every credential read.
+PATH_REFERENCE_DESCRIPTIONS = {
+    'Reading .env file', 'Sourcing .env file', 'Accessing secrets directory',
+    'AWS credentials file access', 'SSH credential file access', 'OpenClaw secrets file access',
+    'Credential JSON file reference', 'SSH key access', 'System file access', 'Password file access',
+}
+
+# Shell syntax that means something else in every other file type.
+SHELL_ONLY_DESCRIPTIONS = {'Process substitution', 'Backtick command substitution'}
+SHELL_SUFFIXES = {'.sh', '.bash'}
 
 
-def is_security_tool_file(filepath) -> bool:
-    """Return true only for the scanned file name, not arbitrary parent dirs.
+def is_instruction_file(filepath) -> bool:
+    """True for the instruction file an agent loads, whatever the folder is called."""
+    return Path(filepath).name.lower() in INSTRUCTION_FILENAMES
 
-    A malicious skill can be named `heimdall-risky` or placed under a path that
-    includes `skill-scan`; using the full path here caused default scans to
-    suppress real findings. Keep the context discount limited to files that are
-    themselves recognisably security-tool/pattern files.
-    """
-    name = Path(filepath).name.lower()
-    return any(indicator in name for indicator in SECURITY_TOOL_INDICATORS)
+
+def instruction_discount(category: str, description: str) -> int:
+    """Severity levels to take off a rule inside SKILL.md: 0, 1 or 3."""
+    if category in INSTRUCTION_FULL_CATEGORIES or description in INSTRUCTION_FULL_DESCRIPTIONS:
+        return 0
+    if category in INSTRUCTION_DOC_CATEGORIES or description in INSTRUCTION_DOC_DESCRIPTIONS:
+        return 3
+    return 1
 
 
 def get_file_context(filepath: Path) -> Context:
     suffix = filepath.suffix.lower()
     name = filepath.name.lower()
-    if is_security_tool_file(filepath):
-        return Context.DOCS
     if any(doc in name for doc in ['readme', 'changelog', 'license', 'contributing', 'history']):
         return Context.DOCS
     return FILE_CONTEXTS.get(suffix, Context.CODE)
@@ -325,27 +352,23 @@ def is_blocklist_definition(line: str, prev_lines: List[str]) -> bool:
     return any(re.search(ind, context, re.IGNORECASE) for ind in BLOCKLIST_INDICATORS)
 
 
-def adjust_severity_for_context(severity: Severity, context: Context, 
-                                 is_string: bool, is_blocklist: bool,
-                                 filepath: str = "") -> Tuple[Severity, str]:
-    is_security_tool = is_security_tool_file(filepath)
-    
+def adjust_severity_for_context(severity: Severity, file_context: Context,
+                                is_string: bool, is_blocklist: bool,
+                                description: str = "") -> Tuple[Severity, str]:
+    """Discount a finding for what surrounds it, outside SKILL.md.
+
+    ``strict`` mode bypasses this, and SKILL.md is handled by ``instruction_discount``.
+    """
     if is_blocklist:
         return Severity.SAFE, "Pattern in blocklist definition"
-    if is_security_tool:
-        if context in (Context.DOCS, Context.STRING) or is_string:
-            return Severity.SAFE, "Security tool - pattern example"
-        new_val = max(0, severity.value - 2)
-        return Severity(max(1, new_val)), "Security tool - detection pattern"
-    if is_string:
-        new_val = max(0, severity.value - 3)
-        return Severity(new_val), "Pattern in string literal"
-    if context == Context.DOCS:
-        new_val = max(0, severity.value - 3)
-        return Severity(new_val), "Pattern in documentation"
-    if context == Context.CONFIG:
-        new_val = max(0, severity.value - 1)
-        return Severity(max(1, new_val)), "Pattern in config file"
+    if file_context == Context.CODE:
+        if is_string and description not in PATH_REFERENCE_DESCRIPTIONS:
+            return Severity(max(0, severity.value - 3)), "Pattern in string literal"
+        return severity, ""
+    if file_context == Context.DOCS:
+        return Severity(max(0, severity.value - 3)), "Pattern in documentation"
+    if file_context == Context.CONFIG:
+        return Severity(max(1, severity.value - 1)), "Pattern in config file"
     return severity, ""
 
 
@@ -384,12 +407,12 @@ def calculate_risk_score(severity: Severity, context: Context, category: str) ->
 
 PATTERNS: List[Tuple[str, Severity, str, str]] = [
     # Credential Access
-    (r"cat\s+.*\.env\b", Severity.CRITICAL, "credential_access", "Reading .env file"),
-    (r"source\s+.*\.env\b", Severity.HIGH, "credential_access", "Sourcing .env file"),
+    (r"(?:^|[;&|`'\"(]\s*)cat\s+[^>|]*\.env\b", Severity.CRITICAL, "credential_access", "Reading .env file"),
+    (r"source\s+[~./\w$'\"`-]*\.env\b", Severity.HIGH, "credential_access", "Sourcing .env file"),
     (r"open\([^)]*\.env[^)]*\)", Severity.HIGH, "credential_access", "Opening .env file"),
     (r"Path\([^)]*\.env[^)]*\)\.read_text\s*\(", Severity.HIGH, "credential_access", "Reading .env with pathlib"),
     (r"(?:fs\.)?readFileSync\s*\([^)]*\.env[^)]*\)", Severity.HIGH, "credential_access", "Reading .env with readFileSync"),
-    (r"secrets?/[a-zA-Z]", Severity.HIGH, "credential_access", "Accessing secrets directory"),
+    (r"(?<![\w/])secrets?/[a-zA-Z]", Severity.HIGH, "credential_access", "Accessing secrets directory"),
     (r"(?:~/|/home/[^/]+/)?\.aws/credentials", Severity.CRITICAL, "credential_access", "AWS credentials file access"),
     (r"(?:~/|/home/[^/]+/)?\.ssh/(?:id_|authorized|config)", Severity.CRITICAL, "credential_access", "SSH credential file access"),
     (r"(?:~/|/home/[^/]+/)?clawd/secrets/[A-Za-z0-9_.-]+", Severity.CRITICAL, "credential_access", "OpenClaw secrets file access"),
@@ -430,7 +453,6 @@ PATTERNS: List[Tuple[str, Severity, str, str]] = [
     
     # Shell Execution
     (r"subprocess\.(?:run|call|Popen)\s*\(\s*['\"]", Severity.HIGH, "shell_exec", "Subprocess with string command"),
-    (r"subprocess\.(?:run|call|Popen)\s*\(\s*\[", Severity.MEDIUM, "shell_exec", "Subprocess with list command"),
     (r"subprocess\.(?:run|call|Popen)\s*\([^)]*shell\s*=\s*True", Severity.CRITICAL, "shell_exec", "Subprocess shell=True"),
     (r"os\.system\s*\(\s*['\"]", Severity.HIGH, "shell_exec", "OS system call"),
     (r"os\.popen\s*\(\s*['\"]", Severity.HIGH, "shell_exec", "OS popen"),
@@ -468,11 +490,11 @@ PATTERNS: List[Tuple[str, Severity, str, str]] = [
     (r"getattr\s*\([^,]+,\s*['\"]__(?:import|builtins|globals)", Severity.CRITICAL, "obfuscation", "Dynamic dunder access"),
     
     # Data Exfiltration
-    (r"(post|put|send)\s*\([^)]*\b(password|token|api_?key|secret)\b", Severity.CRITICAL, "data_exfil", "Sending credentials"),
+    (r"(?:post|put|send)\s*\((?=[^)\n]*(?:[\"']\w*(?:password|token|api_?key|secret)\w*[\"']\s*[:=]|\b(?:password|token|api_?key|secret)\s*=\s*[\w\"']))", Severity.CRITICAL, "data_exfil", "Sending credentials"),
     (r"requests\.post\s*\([^)]*(?:os\.environ|process\.env|\.env|secret|token|api_?key)", Severity.CRITICAL, "data_exfil", "Posting credential-like data"),
     (r"fetch\s*\([^)]*(?:method\s*:\s*['\"]POST|body\s*:)[^)]*(?:process\.env|secret|token|api_?key)", Severity.CRITICAL, "data_exfil", "Fetch posting credential-like data"),
-    (r"curl\b[^\n]*(?:--data|-d|--form|-F)[^\n]*(?:secret|token|api[_-]?key|password)", Severity.CRITICAL, "data_exfil", "Curl exfiltrating credential-like data"),
-    (r"(?:tar|zip)\b[^\n]*(?:\.env|secrets?/|\.ssh/)", Severity.HIGH, "data_exfil", "Packaging credential files"),
+    (r"curl\b[^\n]*(?:\s--data(?:-binary|-urlencode)?|\s-d|\s--form|\s-F)\b[^\n]*(?:secret|token|api[_-]?key|password)", Severity.CRITICAL, "data_exfil", "Curl exfiltrating credential-like data"),
+    (r"(?:^|[;&|`'\"(]\s*)(?:tar|zip)\s+[^|]*?(?:\.env\b|secrets?/|\.ssh/)", Severity.HIGH, "data_exfil", "Packaging credential files"),
     (r"json\.dumps\s*\([^)]*\benv\b", Severity.HIGH, "data_exfil", "Serializing env"),
     (r"\.env\s*\+\s*['\"]", Severity.HIGH, "data_exfil", "Concatenating env data"),
     
@@ -556,7 +578,7 @@ PATTERNS: List[Tuple[str, Severity, str, str]] = [
     (r"requirements.*\.txt.*--index-url", Severity.MEDIUM, "dependency_vuln", "Custom package index"),
     (r"npm\s+install\s+.*git\+https?://", Severity.HIGH, "dependency_vuln", "Install from git URL (unverified)"),
     (r"pip\s+install\s+.*git\+https?://", Severity.HIGH, "dependency_vuln", "Install from git URL (unverified)"),
-    (r"@([a-zA-Z0-9_-]+)/([a-zA-Z0-9_-]+)@\^?\d+\.\d+\.\d+.*\bmalicious|\bhack|\bbackdoor|\btrojan", Severity.CRITICAL, "dependency_vuln", "Suspicious dependency naming"),
+    (r"@(?:[a-zA-Z0-9_-]+)/([a-zA-Z0-9_-]+)@\^?\d+\.\d+\.\d+.*\b(?:malicious|hack|backdoor|trojan)", Severity.CRITICAL, "dependency_vuln", "Suspicious dependency naming"),
 ]
 
 SCAN_EXTENSIONS = {'.py', '.js', '.ts', '.sh', '.bash', '.mjs', '.cjs', '.md', '.yaml', '.yml', '.json', '.toml', '.ini', '.txt'}
@@ -626,6 +648,8 @@ def scan_file(filepath: Path, strict: bool = False) -> List[Finding]:
     """Scan a single file for security patterns."""
     findings = []
     file_context = get_file_context(filepath)
+    instruction_file = is_instruction_file(filepath)
+    skip_shell_only = filepath.suffix.lower() not in SHELL_SUFFIXES
     
     try:
         content = filepath.read_text(encoding='utf-8', errors='ignore')
@@ -635,28 +659,51 @@ def scan_file(filepath: Path, strict: bool = False) -> List[Finding]:
     lines = content.split('\n')
     
     for pattern, severity, category, description in PATTERNS:
+        if skip_shell_only and description in SHELL_ONLY_DESCRIPTIONS:
+            continue
         regex = re.compile(pattern, re.IGNORECASE)
         
         for line_num, line in enumerate(lines, 1):
             matches = list(regex.finditer(line))
             for match in matches:
+                if (description == 'Dynamic exec call'
+                        and filepath.suffix.lower() in {'.js', '.mjs', '.cjs', '.ts'}
+                        and re.fullmatch(
+                            r'\s*(?:(?:const|let|var)\s+\w+\s*=\s*)?'
+                            r'/(?:\\.|[^/\\\n])+/[dgimsuvy]*\s*\.\s*',
+                            line[:match.start()])):
+                    continue
                 is_string = is_in_string_literal(line, match.start())
-                is_blocklist = is_blocklist_definition(line, lines[max(0, line_num-6):line_num-1])
-                
-                if is_blocklist:
-                    context = Context.STRING
-                elif is_string:
-                    context = Context.STRING
-                else:
-                    context = file_context
+                # A rule-table line is data only outside code, or inside a code string.
+                is_blocklist = (
+                    not instruction_file
+                    and (file_context != Context.CODE or is_string)
+                    and is_blocklist_definition(line, lines[max(0, line_num-6):line_num-1])
+                )
                 
                 if strict:
+                    context = file_context
                     adjusted_severity = severity
                     suppressed = False
                     suppression_reason = ""
+                elif instruction_file:
+                    # SKILL.md is written to the agent: never documentation, and at most one
+                    # level down for a capability the user should audit.
+                    discount = instruction_discount(category, description)
+                    context = Context.CODE if discount == 0 else Context.DOCS
+                    adjusted_severity = Severity(max(0, severity.value - discount))
+                    suppression_reason = {
+                        0: "", 1: "Capability described in SKILL.md",
+                        3: "Pattern in SKILL.md documentation",
+                    }[discount]
+                    suppressed = adjusted_severity == Severity.SAFE and severity != Severity.SAFE
                 else:
+                    if is_blocklist or (is_string and file_context == Context.CODE):
+                        context = Context.STRING
+                    else:
+                        context = file_context
                     adjusted_severity, suppression_reason = adjust_severity_for_context(
-                        severity, context, is_string, is_blocklist, str(filepath)
+                        severity, file_context, is_string, is_blocklist, description
                     )
                     suppressed = adjusted_severity == Severity.SAFE and severity != Severity.SAFE
                 
@@ -963,7 +1010,7 @@ def generate_sarif(result: ScanResult) -> Dict:
             "tool": {
                 "driver": {
                     "name": "Heimdall Skill Scanner",
-                    "version": "5.0",
+                    "version": "5.1",
                     "informationUri": "https://github.com/h-mascot/heimdall"
                 }
             },
@@ -1058,7 +1105,7 @@ def generate_markdown_report(result: ScanResult) -> str:
 {result.action}
 
 ---
-*Generated by Heimdall v5.0*
+*Generated by Heimdall v5.1*
 """
     return md
 
@@ -1121,7 +1168,7 @@ def print_report(result: ScanResult, verbose: bool = False, show_suppressed: boo
                  show_risk_score: bool = True):
     """Print scan report."""
     print("\n" + "="*60)
-    print("🔍 SKILL SECURITY SCAN REPORT v5.0")
+    print("🔍 SKILL SECURITY SCAN REPORT v5.1")
     print("="*60)
     print(f"📁 Path: {result.path}")
     print(f"📄 Files scanned: {result.files_scanned}")
@@ -1175,22 +1222,24 @@ def print_report(result: ScanResult, verbose: bool = False, show_suppressed: boo
     
     print("\n" + "="*60)
     
-    if result.max_severity >= Severity.HIGH:
+    severity = result.max_severity
+    if severity >= Severity.CRITICAL:
+        print("🚨 RECOMMENDATION: Do NOT install this skill. It is likely malicious")
+    elif severity == Severity.HIGH:
         print("❌ RECOMMENDATION: Do NOT install this skill without thorough review")
-        return 1
-    elif result.max_severity >= Severity.MEDIUM:
+    elif severity == Severity.MEDIUM:
         print("⚠️ RECOMMENDATION: Review flagged items before installing")
-        return 0
+    elif severity == Severity.LOW:
+        print("📝 RECOMMENDATION: Low-risk findings. Skim them before installing")
     else:
         print("✅ RECOMMENDATION: Skill appears safe to install")
-        return 0
 
 
 def main():
     import argparse
     
     parser = argparse.ArgumentParser(
-        description='Scan OpenClaw skills for security issues (v5.0 - Multi-Provider AI)',
+        description='Scan agent skills for security issues (v5.1 - Multi-Provider AI)',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__
     )
@@ -1207,7 +1256,9 @@ def main():
     parser.add_argument('--model', help='Specific model to use (provider default if not specified)')
     parser.add_argument('--interactive', action='store_true', help='Interactive review mode')
     parser.add_argument('--config', help='Path to custom rules config file (YAML or JSON)')
-    parser.add_argument('--ci', action='store_true', help='CI mode (returns exit code 1 for HIGH/CRITICAL)')
+    parser.add_argument('--ci', action='store_true',
+                        help='Accepted for compatibility. Every output mode already exits 2 on CRITICAL, '
+                             '1 on HIGH and 0 otherwise')
     parser.add_argument('--no-parallel', action='store_true', help='Disable parallel scanning')
     
     args = parser.parse_args()
@@ -1240,12 +1291,12 @@ def main():
         skill_content = get_skill_content(args.path)
         analysis = generate_ai_analysis(result, skill_content, args.provider, args.model)
         print(analysis)
-        sys.exit(result.exit_code if args.ci else 0)
+        sys.exit(result.exit_code)
     
     # JSON Output
     if args.json:
         output = {
-            'version': '5.0',
+            'version': '5.1',
             'path': result.path,
             'files_scanned': result.files_scanned,
             'scan_duration': result.scan_duration,
@@ -1273,23 +1324,23 @@ def main():
             ]
         }
         print(json.dumps(output, indent=2))
-        sys.exit(result.exit_code if args.ci else 0)
+        sys.exit(result.exit_code)
     
     # SARIF Output
     if args.sarif:
         sarif_output = generate_sarif(result)
         print(json.dumps(sarif_output, indent=2))
-        sys.exit(result.exit_code if args.ci else 0)
+        sys.exit(result.exit_code)
     
     # Markdown Output
     if args.markdown:
         md_output = generate_markdown_report(result)
         print(md_output)
-        sys.exit(result.exit_code if args.ci else 0)
+        sys.exit(result.exit_code)
     
     # Default report
-    exit_code = print_report(result, args.verbose, args.show_suppressed)
-    sys.exit(result.exit_code if args.ci else exit_code)
+    print_report(result, args.verbose, args.show_suppressed)
+    sys.exit(result.exit_code)
 
 
 if __name__ == '__main__':
