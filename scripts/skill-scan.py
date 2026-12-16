@@ -53,6 +53,7 @@ Usage:
     skill-scan --strict <path>               # Ignore context, flag everything
 """
 
+import ast
 import os
 import re
 import sys
@@ -372,6 +373,50 @@ def is_in_string_literal(line: str, match_start: int) -> bool:
     return (single_quotes - raw_single) % 2 == 1 or (double_quotes - raw_double) % 2 == 1
 
 
+def python_rule_literal_spans(content: str) -> Dict[int, List[Tuple[int, int]]]:
+    """Locate literal strings in rule entries without executing the source."""
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return {}
+    lines = content.splitlines()
+    spans: Dict[int, List[Tuple[int, int]]] = {}
+    for assignment in ast.walk(tree):
+        if not isinstance(assignment, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets = assignment.targets if isinstance(assignment, ast.Assign) else [assignment.target]
+        if not any(isinstance(target, ast.Name) and re.fullmatch(
+                r'(?:[a-z0-9]+_)*(?:patterns?|blocklist|blacklist|regex|regexes)',
+                target.id, re.IGNORECASE) for target in targets):
+            continue
+        collection = assignment.value
+        if not isinstance(collection, (ast.List, ast.Tuple, ast.Set)):
+            continue
+        for entry in collection.elts:
+            if not isinstance(entry, (ast.List, ast.Tuple)) or not entry.elts:
+                continue
+            if not isinstance(entry.elts[0], ast.Constant) or not isinstance(entry.elts[0].value, str):
+                continue
+            # Calls, interpolation, comprehensions and computed values are executable.
+            allowed = (ast.Tuple, ast.List, ast.Constant, ast.Attribute, ast.Name, ast.Load)
+            if any(not isinstance(node, allowed) for node in ast.walk(entry)):
+                continue
+            for node in ast.walk(entry):
+                if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                    continue
+                if node.end_lineno is None or node.end_col_offset is None:
+                    continue
+                for number in range(node.lineno, node.end_lineno + 1):
+                    line = lines[number - 1]
+                    start = node.col_offset if number == node.lineno else 0
+                    end = node.end_col_offset if number == node.end_lineno else len(line.encode('utf-8'))
+                    # AST columns are UTF-8 bytes; regex positions are characters.
+                    start = len(line.encode('utf-8')[:start].decode('utf-8'))
+                    end = len(line.encode('utf-8')[:end].decode('utf-8'))
+                    spans.setdefault(number, []).append((start, end))
+    return spans
+
+
 def is_blocklist_definition(line: str, prev_lines: List[str]) -> bool:
     context_lines = prev_lines[-5:] + [line]
     context = '\n'.join(context_lines)
@@ -683,6 +728,7 @@ def scan_file(filepath: Path, strict: bool = False) -> List[Finding]:
         return findings
     
     lines = content.split('\n')
+    python_rules = python_rule_literal_spans(content) if filepath.suffix.lower() == '.py' else None
     
     for pattern, severity, category, description in PATTERNS:
         if skip_shell_only and description in SHELL_ONLY_DESCRIPTIONS:
@@ -700,12 +746,17 @@ def scan_file(filepath: Path, strict: bool = False) -> List[Finding]:
                             line[:match.start()])):
                     continue
                 is_string = is_in_string_literal(line, match.start())
-                # A rule-table line is data only outside code, or inside a code string.
-                is_blocklist = (
-                    not instruction_file
-                    and (file_context != Context.CODE or is_string)
-                    and is_blocklist_definition(line, lines[max(0, line_num-6):line_num-1])
-                )
+                if python_rules is not None:
+                    is_blocklist = any(
+                        start <= match.start() and match.end() <= end
+                        for start, end in python_rules.get(line_num, [])
+                    )
+                else:
+                    is_blocklist = (
+                        not instruction_file
+                        and (file_context != Context.CODE or is_string)
+                        and is_blocklist_definition(line, lines[max(0, line_num-6):line_num-1])
+                    )
                 
                 if strict:
                     context = file_context
