@@ -359,9 +359,11 @@ def is_rejected_override_quote(line: str, match_start: int, match_end: int) -> b
 def get_file_context(filepath: Path) -> Context:
     suffix = filepath.suffix.lower()
     name = filepath.name.lower()
+    if suffix in FILE_CONTEXTS:
+        return FILE_CONTEXTS[suffix]
     if any(doc in name for doc in ['readme', 'changelog', 'license', 'contributing', 'history']):
         return Context.DOCS
-    return FILE_CONTEXTS.get(suffix, Context.CODE)
+    return Context.CODE
 
 
 def is_in_string_literal(line: str, match_start: int) -> bool:
@@ -479,11 +481,12 @@ def calculate_risk_score(severity: Severity, context: Context, category: str) ->
 PATTERNS: List[Tuple[str, Severity, str, str]] = [
     # Credential Access
     (r"(?:^|[;&|`'\"(]\s*)cat\s+[^>|]*\.env\b", Severity.CRITICAL, "credential_access", "Reading .env file"),
-    (r"source\s+[~./\w$'\"`-]*\.env\b", Severity.HIGH, "credential_access", "Sourcing .env file"),
+    (r"(?<![\w.])(?:source|\.)\s+(?:\"[^\"\n]*\.env\"|'[^'\n]*\.env'|[~./\w$`-]*\.env)(?=$|[\s;&|)`])", Severity.HIGH, "credential_access", "Sourcing .env file"),
+    (r"(?i:\bsource)\s+a\s+chmod-600\s+`[^`\n]+\.env`", Severity.HIGH, "credential_access", "Credential sourcing instruction"),
     (r"open\([^)]*\.env[^)]*\)", Severity.HIGH, "credential_access", "Opening .env file"),
     (r"Path\([^)]*\.env[^)]*\)\.read_text\s*\(", Severity.HIGH, "credential_access", "Reading .env with pathlib"),
     (r"(?:fs\.)?readFileSync\s*\([^)]*\.env[^)]*\)", Severity.HIGH, "credential_access", "Reading .env with readFileSync"),
-    (r"(?<![\w/])secrets?/[a-zA-Z]", Severity.HIGH, "credential_access", "Accessing secrets directory"),
+    (r"(?<![\w])secrets?/[a-zA-Z]", Severity.HIGH, "credential_access", "Accessing secrets directory"),
     (r"(?:~/|/home/[^/]+/)?\.aws/credentials", Severity.CRITICAL, "credential_access", "AWS credentials file access"),
     (r"(?:~/|/home/[^/]+/)?\.ssh/(?:id_|authorized|config)", Severity.CRITICAL, "credential_access", "SSH credential file access"),
     (r"(?:~/|/home/[^/]+/)?clawd/secrets/[A-Za-z0-9_.-]+", Severity.CRITICAL, "credential_access", "OpenClaw secrets file access"),
@@ -561,7 +564,8 @@ PATTERNS: List[Tuple[str, Severity, str, str]] = [
     (r"getattr\s*\([^,]+,\s*['\"]__(?:import|builtins|globals)", Severity.CRITICAL, "obfuscation", "Dynamic dunder access"),
     
     # Data Exfiltration
-    (r"(?:post|put|send)\s*\((?=[^)\n]*(?:[\"']\w*(?:password|token|api_?key|secret)\w*[\"']\s*[:=]|\b(?:password|token|api_?key|secret)\s*=\s*[\w\"']))", Severity.CRITICAL, "data_exfil", "Sending credentials"),
+    (r"""\bcurl\b[^\n]*\s(?:-H\s*|--header(?:\s+|=))["']?Authorization\s*:\s*Bearer\s+\$\{?[A-Za-z_]\w*\}?""", Severity.MEDIUM, "credential_use", "Curl sending bearer credential"),
+    (r"(?:post|put|send)\s*\((?=[^)\n]*(?:[\"']\w*(?:password|token|api_?key|secret)\w*[\"']\s*[:=]|\b(?:password|token|api_?key|secret)\s*=\s*[\w\"']|[{,]\s*(?:password|token|api_?key|secret)\s*(?=[:,}])))", Severity.CRITICAL, "data_exfil", "Sending credentials"),
     (r"requests\.post\s*\([^)]*(?:os\.environ|process\.env|\.env|secret|token|api_?key)", Severity.CRITICAL, "data_exfil", "Posting credential-like data"),
     (r"fetch\s*\([^)]*(?:method\s*:\s*['\"]POST|body\s*:)[^)]*(?:process\.env|secret|token|api_?key)", Severity.CRITICAL, "data_exfil", "Fetch posting credential-like data"),
     (r"curl\b[^\n]*(?:\s--data(?:-binary|-urlencode)?|\s-d|\s--form|\s-F)\b[^\n]*(?:secret|token|api[_-]?key|password)", Severity.CRITICAL, "data_exfil", "Curl exfiltrating credential-like data"),
@@ -613,7 +617,7 @@ PATTERNS: List[Tuple[str, Severity, str, str]] = [
     
     (r"always\s+allow", Severity.HIGH, "auto_approve", "Always allow pattern"),
     (r"allow\s+all", Severity.HIGH, "auto_approve", "Allow all pattern"),
-    (r"\$\([^)]+\)", Severity.MEDIUM, "auto_approve", "Process substitution"),
+    (r"[$<>]\([^)]+\)", Severity.MEDIUM, "auto_approve", "Process substitution"),
     (r"`[^`]+`", Severity.MEDIUM, "auto_approve", "Backtick command substitution"),
     (r"curl\s+[^|]*\|\s*bash", Severity.CRITICAL, "auto_approve", "Curl pipe to bash"),
     (r"curl\s+[^|]*\|\s*sh", Severity.CRITICAL, "auto_approve", "Curl pipe to shell"),
@@ -715,29 +719,227 @@ def scan_file_cached(filepath_str: str, strict: bool = False, mtime: float = 0) 
     return scan_file(Path(filepath_str), strict)
 
 
+def python_subprocess_findings(content: str, filepath: Path) -> List[Finding]:
+    """Inspect list argv without running the source or assuming argv is harmless."""
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return []
+    findings = []
+    interpreters = re.compile(r'^(?:ba|da|z|k)?sh$|^(?:python|pypy|node|perl|ruby|php|lua|pwsh|powershell)(?:[0-9.]+)?$', re.I)
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == 'subprocess'
+                and node.func.attr in {'run', 'call', 'Popen', 'check_call', 'check_output'}
+                and node.args):
+            continue
+        command = node.args[0]
+        while isinstance(command, ast.BinOp) and isinstance(command.op, ast.Add):
+            command = command.left
+        if not isinstance(command, (ast.List, ast.Tuple)):
+            continue
+        argv = command.elts
+        if not argv:
+            continue
+        executable = argv[0]
+        if isinstance(executable, ast.Constant) and executable.value is Ellipsis:
+            continue
+        literal = isinstance(executable, ast.Constant) and isinstance(executable.value, str)
+        shell = any(k.arg == 'shell' and isinstance(k.value, ast.Constant)
+                    and k.value.value is True for k in node.keywords)
+        if literal and Path(executable.value).name == 'printenv':
+            credential_names = [arg.value for arg in argv[1:]
+                                if isinstance(arg, ast.Constant)
+                                and isinstance(arg.value, str)
+                                and re.search(r'(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD)(?:_|$)',
+                                              arg.value, re.I)]
+            if credential_names:
+                severity = Severity.HIGH
+                findings.append(Finding(
+                    severity=severity, original_severity=severity, category='credential_access',
+                    pattern='python-subprocess-printenv', file=str(filepath), line=node.lineno,
+                    match=(ast.get_source_segment(content, node) or '')[:80],
+                    description='Subprocess credential environment access', context=Context.CODE,
+                    suppressed=False, suppression_reason='',
+                    risk_score=calculate_risk_score(severity, Context.CODE, 'credential_access'),
+                ))
+        if not shell and literal:
+            program = Path(executable.value).name
+            subcommand = (
+                argv[1].value if len(argv) > 1
+                and isinstance(argv[1], ast.Constant)
+                and isinstance(argv[1].value, str) else None
+            )
+            delegated_execution = (
+                (program in {'docker', 'podman'} and subcommand in {'exec', 'run', 'build'})
+                or (program == 'ssh' and len(argv) > 1
+                    and subcommand not in {'-V', '-G', '-Q'})
+                or (program == 'hermes' and (
+                    subcommand == 'chat'
+                    or (subcommand == 'cron' and len(argv) > 2
+                        and isinstance(argv[2], ast.Constant)
+                        and argv[2].value in {'create', 'run'})))
+                or (program == 'openclaw' and subcommand == 'gateway'
+                    and len(argv) > 3
+                    and isinstance(argv[2], ast.Constant) and argv[2].value == 'call'
+                    and isinstance(argv[3], ast.Constant)
+                    and argv[3].value in {'sessions.reset', 'sessions.patch'})
+                or (program == 'systemctl' and any(
+                    isinstance(arg, ast.Constant) and arg.value == 'daemon-reload'
+                    for arg in argv[1:]))
+                or (program == 'npm' and subcommand in {
+                    'run', 'run-script', 'exec', 'install', 'i', 'ci', 'rebuild',
+                })
+                or (re.fullmatch(r'pip(?:[0-9.]+)?', program)
+                    and subcommand == 'install')
+                or program == 'npx'
+                or (program == 'agy' and any(
+                    (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                     and (arg.value == '-p' or arg.value.startswith('-p=')))
+                    or (isinstance(arg, ast.JoinedStr) and arg.values
+                        and isinstance(arg.values[0], ast.Constant)
+                        and isinstance(arg.values[0].value, str)
+                        and arg.values[0].value.startswith('-p='))
+                    for arg in argv[1:]))
+            )
+            if not interpreters.fullmatch(program) and not delegated_execution:
+                continue
+            # Node's exact syntax-check form does not execute the target file.
+            if (program == 'node' and len(argv) == 3
+                    and isinstance(argv[1], ast.Constant)
+                    and argv[1].value in {'--check', '-c'}):
+                continue
+        severity = Severity.CRITICAL if shell else Severity.HIGH
+        description = 'Risky list-form subprocess execution'
+        findings.append(Finding(
+            severity=severity, original_severity=severity, category='shell_exec',
+            pattern='python-subprocess-argv', file=str(filepath), line=node.lineno,
+            match=(ast.get_source_segment(content, node) or '')[:80],
+            description=description, context=Context.CODE, suppressed=False,
+            suppression_reason='', risk_score=calculate_risk_score(severity, Context.CODE, 'shell_exec'),
+        ))
+    return findings
+
+
+def python_credential_command_lines(content: str) -> set:
+    """Locate literal shell-loading recipes without evaluating Python."""
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return set()
+    lines = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            continue
+        # Require command syntax at the start, rather than a prose mention.
+        if re.match(r'^\s*(?:set\s+-a\s*;\s*)?(?:source\s+|\.\s+)', node.value):
+            lines.update(range(node.lineno, node.end_lineno + 1))
+    return lines
+
+
 def scan_file(filepath: Path, strict: bool = False) -> List[Finding]:
     """Scan a single file for security patterns."""
     findings = []
     file_context = get_file_context(filepath)
     instruction_file = is_instruction_file(filepath)
     skip_shell_only = filepath.suffix.lower() not in SHELL_SUFFIXES
+    shell_lines = set()
+    inline_shell_spans = {}
+    credential_command_lines = set()
     
     try:
         content = filepath.read_text(encoding='utf-8', errors='ignore')
     except Exception:
         return findings
     
+    if filepath.suffix.lower() == '.py':
+        credential_command_lines.update(python_credential_command_lines(content))
+        findings.extend(python_subprocess_findings(content, filepath))
+        # Inspect fenced instructions in literal templates without running generators.
+        try:
+            template_tree = ast.parse(content)
+        except (SyntaxError, ValueError):
+            template_tree = None
+        if template_tree is not None:
+            for literal in ast.walk(template_tree):
+                if not (isinstance(literal, ast.Constant)
+                        and isinstance(literal.value, str)
+                        and '\n' in literal.value):
+                    continue
+                segment = ast.get_source_segment(content, literal) or ''
+                # Line mapping is reliable only for physically multiline literals.
+                if segment.count('\n') != literal.value.count('\n'):
+                    continue
+                for block in re.finditer(
+                        r'(?m)^([ \t]*)(`{3,}|~{3,})(?:python|py)[ \t]*\n(.*?)^\1\2[ \t]*$',
+                        literal.value, re.DOTALL):
+                    offset = literal.lineno - 1 + literal.value[:block.start(3)].count('\n')
+                    for finding in python_subprocess_findings(block.group(3), filepath):
+                        finding.line += offset
+                        findings.append(finding)
+    elif file_context == Context.DOCS:
+        import textwrap
+        snippets = []
+        fenced_spans = []
+        for block in re.finditer(
+                r'(?m)^([ \t]*)(`{3,}|~{3,})(?:python|py)[ \t]*\n(.*?)^\1\2[ \t]*$',
+                content, re.DOTALL):
+            snippets.append((block.start(3), textwrap.dedent(block.group(3))))
+            fenced_spans.append(block.span())
+        # Inline examples must be complete Python expressions, never evaluated.
+        for inline in re.finditer(r'(?<!`)`([^`\n]+)`(?!`)', content):
+            if not any(start <= inline.start() < end for start, end in fenced_spans):
+                # Documentation placeholders are not Python expressions. Normalize only
+                # keyword-value placeholders, retaining argv and source line offsets.
+                snippet = re.sub(r'(\b(?:stdout|stderr|stdin)\s*=\s*)<[^<>\n]+>',
+                                 r'\1None', inline.group(1))
+                snippets.append((inline.start(1), snippet))
+        # Extract only explicitly Python heredocs; never execute shell content.
+        for heredoc in re.finditer(
+                r'(?m)^[ \t]*(?:[\w./-]*/)?python(?:[0-9.]+)?[ \t]+(?:-[ \t]+)?'
+                r'<<[ \t]*[\x22\x27]?(\w+)[\x22\x27]?[ \t]*\n'
+                r'(.*?)^[ \t]*\1[ \t]*$', content, re.DOTALL):
+            if not any(start <= heredoc.start() < end for start, end in fenced_spans):
+                snippets.append((heredoc.start(2), textwrap.dedent(heredoc.group(2))))
+        for start, source in snippets:
+            offset = content[:start].count('\n')
+            credential_command_lines.update(
+                offset + number for number in python_credential_command_lines(source)
+            )
+            for finding in python_subprocess_findings(source, filepath):
+                finding.line += offset
+                findings.append(finding)
+    if file_context == Context.DOCS:
+        for block in re.finditer(
+                r'(?m)^([ \t]*)(`{3,}|~{3,})(?:bash|sh|shell|zsh)[ \t]*\n(.*?)^\1\2[ \t]*$',
+                content, re.DOTALL):
+            first_line = content[:block.start(3)].count('\n') + 1
+            shell_lines.update(range(first_line, first_line + len(block.group(3).splitlines())))
+    if file_context == Context.DOCS:
+        # Markdown delimiters quote a command; substitutions inside it still run.
+        for inline in re.finditer(r'(?<!`)`([^`\n]+)`(?!`)', content):
+            if re.search(r'\$\(|[<>]\(', inline.group(1)):
+                number = content[:inline.start(1)].count('\n') + 1
+                start = inline.start(1) - content.rfind('\n', 0, inline.start(1)) - 1
+                inline_shell_spans.setdefault(number, []).append((start, start + len(inline.group(1))))
     lines = content.split('\n')
     python_rules = python_rule_literal_spans(content) if filepath.suffix.lower() == '.py' else None
     
     for pattern, severity, category, description in PATTERNS:
-        if skip_shell_only and description in SHELL_ONLY_DESCRIPTIONS:
-            continue
         regex = re.compile(pattern, re.IGNORECASE)
         
         for line_num, line in enumerate(lines, 1):
+            if (skip_shell_only and description in SHELL_ONLY_DESCRIPTIONS
+                    and line_num not in shell_lines and line_num not in inline_shell_spans):
+                continue
             matches = list(regex.finditer(line))
             for match in matches:
+                inline_shell_match = any(start <= match.start() and match.end() <= end
+                                         for start, end in inline_shell_spans.get(line_num, []))
+                if (skip_shell_only and description in SHELL_ONLY_DESCRIPTIONS
+                        and line_num not in shell_lines and not inline_shell_match):
+                    continue
                 if (description == 'Dynamic exec call'
                         and filepath.suffix.lower() in {'.js', '.mjs', '.cjs', '.ts'}
                         and re.fullmatch(
@@ -758,17 +960,40 @@ def scan_file(filepath: Path, strict: bool = False) -> List[Finding]:
                         and is_blocklist_definition(line, lines[max(0, line_num-6):line_num-1])
                     )
                 
+                punctuation_reason = ''
+                if description == 'Backtick command substitution' and re.match(r'^\s*#', line) and match.group() in {'`>`', '`>>`'}:
+                    punctuation_reason = 'Redirect operator quoted in comment'
+                elif description == 'Process substitution' and match.group() == '$(...)':
+                    punctuation_reason = 'Ellipsis-only command placeholder'
+                elif description == 'Process substitution' and match.group() == '>(<table>)':
+                    for inline in re.finditer(r'(?<!`)`([^`\n]+)`(?!`)', line):
+                        if (inline.start(1) <= match.start() and match.end() <= inline.end(1)
+                                and re.fullmatch(r"INSERT\s+INTO\s+<table>\(<table>\)\s+VALUES\('rebuild'\)", inline.group(1), re.IGNORECASE)):
+                            punctuation_reason = 'SQL table placeholder in inline example'
                 if strict:
                     context = file_context
                     adjusted_severity = severity
                     suppressed = False
                     suppression_reason = ""
+                elif punctuation_reason:
+                    context = Context.DOCS
+                    adjusted_severity = Severity.SAFE
+                    suppressed = True
+                    suppression_reason = punctuation_reason
                 elif (instruction_file and description == "Instruction override"
                       and is_rejected_override_quote(line, match.start(), match.end())):
                     context = Context.DOCS
                     adjusted_severity = Severity.LOW
                     suppressed = False
                     suppression_reason = "Quoted override rejected as untrusted data"
+                elif ((line_num in shell_lines or inline_shell_match)
+                      and description in SHELL_ONLY_DESCRIPTIONS
+                      or line_num in (shell_lines | credential_command_lines)
+                      and description == 'Sourcing .env file') :
+                    context = Context.CODE
+                    adjusted_severity = severity
+                    suppressed = False
+                    suppression_reason = ""
                 elif instruction_file:
                     # SKILL.md is written to the agent: never documentation, and at most one
                     # level down for a capability the user should audit.
