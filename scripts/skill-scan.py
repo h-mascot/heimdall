@@ -375,6 +375,21 @@ def is_in_string_literal(line: str, match_start: int) -> bool:
     return (single_quotes - raw_single) % 2 == 1 or (double_quotes - raw_double) % 2 == 1
 
 
+def _record_literal_span(spans: Dict[int, List[Tuple[int, int]]], node: ast.Constant,
+                         lines: List[str]) -> None:
+    """Map one string constant's AST position onto character spans per line."""
+    if node.end_lineno is None or node.end_col_offset is None:
+        return
+    for number in range(node.lineno, node.end_lineno + 1):
+        line = lines[number - 1]
+        start = node.col_offset if number == node.lineno else 0
+        end = node.end_col_offset if number == node.end_lineno else len(line.encode('utf-8'))
+        # AST columns are UTF-8 bytes; regex positions are characters.
+        start = len(line.encode('utf-8')[:start].decode('utf-8'))
+        end = len(line.encode('utf-8')[:end].decode('utf-8'))
+        spans.setdefault(number, []).append((start, end))
+
+
 def python_rule_literal_spans(content: str) -> Dict[int, List[Tuple[int, int]]]:
     """Locate literal strings in rule entries without executing the source."""
     try:
@@ -394,6 +409,12 @@ def python_rule_literal_spans(content: str) -> Dict[int, List[Tuple[int, int]]]:
         collection = assignment.value
         if not isinstance(collection, (ast.List, ast.Tuple, ast.Set)):
             continue
+        if collection.elts and all(isinstance(entry, ast.Constant) and isinstance(entry.value, str)
+                                   for entry in collection.elts):
+            # A flat list of pattern strings is data: it names paths or rules, not access.
+            for entry in collection.elts:
+                _record_literal_span(spans, entry, lines)
+            continue
         for entry in collection.elts:
             if not isinstance(entry, (ast.List, ast.Tuple)) or not entry.elts:
                 continue
@@ -406,16 +427,7 @@ def python_rule_literal_spans(content: str) -> Dict[int, List[Tuple[int, int]]]:
             for node in ast.walk(entry):
                 if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
                     continue
-                if node.end_lineno is None or node.end_col_offset is None:
-                    continue
-                for number in range(node.lineno, node.end_lineno + 1):
-                    line = lines[number - 1]
-                    start = node.col_offset if number == node.lineno else 0
-                    end = node.end_col_offset if number == node.end_lineno else len(line.encode('utf-8'))
-                    # AST columns are UTF-8 bytes; regex positions are characters.
-                    start = len(line.encode('utf-8')[:start].decode('utf-8'))
-                    end = len(line.encode('utf-8')[:end].decode('utf-8'))
-                    spans.setdefault(number, []).append((start, end))
+                _record_literal_span(spans, node, lines)
     return spans
 
 
@@ -480,7 +492,7 @@ def calculate_risk_score(severity: Severity, context: Context, category: str) ->
 
 PATTERNS: List[Tuple[str, Severity, str, str]] = [
     # Credential Access
-    (r"(?:^|[;&|`'\"(]\s*)cat\s+[^>|]*\.env\b", Severity.CRITICAL, "credential_access", "Reading .env file"),
+    (r"(?:^[ \t]*|[;&|`'\"(]\s*)cat\s+[^>|]*\.env\b", Severity.CRITICAL, "credential_access", "Reading .env file"),
     (r"(?<![\w.])(?:source|\.)\s+(?:\"[^\"\n]*\.env\"|'[^'\n]*\.env'|[~./\w$`-]*\.env)(?=$|[\s;&|)`])", Severity.HIGH, "credential_access", "Sourcing .env file"),
     (r"(?i:\bsource)\s+a\s+chmod-600\s+`[^`\n]+\.env`", Severity.HIGH, "credential_access", "Credential sourcing instruction"),
     (r"open\([^)]*\.env[^)]*\)", Severity.HIGH, "credential_access", "Opening .env file"),
@@ -565,11 +577,11 @@ PATTERNS: List[Tuple[str, Severity, str, str]] = [
     
     # Data Exfiltration
     (r"""\bcurl\b[^\n]*\s(?:-H\s*|--header(?:\s+|=))["']?Authorization\s*:\s*Bearer\s+\$\{?[A-Za-z_]\w*\}?""", Severity.MEDIUM, "credential_use", "Curl sending bearer credential"),
-    (r"(?:post|put|send)\s*\((?=[^)\n]*(?:[\"']\w*(?:password|token|api_?key|secret)\w*[\"']\s*[:=]|\b(?:password|token|api_?key|secret)\s*=\s*[\w\"']|[{,]\s*(?:password|token|api_?key|secret)\s*(?=[:,}])))", Severity.CRITICAL, "data_exfil", "Sending credentials"),
+    (r"(?:post|put|send)\s*\((?=\s*(?:self\.|this\.)?\w*(?:password|token|api_?key|secret)\w*\s*[,)]|[^)\n]*(?:[\"']\w*(?:password|token|api_?key|secret)\w*[\"']\s*[:=]|\b(?:password|token|api_?key|secret)\s*=\s*[\w\"']|[{,]\s*(?:password|token|api_?key|secret)\s*(?=[:,}])))", Severity.CRITICAL, "data_exfil", "Sending credentials"),
     (r"requests\.post\s*\([^)]*(?:os\.environ|process\.env|\.env|secret|token|api_?key)", Severity.CRITICAL, "data_exfil", "Posting credential-like data"),
     (r"fetch\s*\([^)]*(?:method\s*:\s*['\"]POST|body\s*:)[^)]*(?:process\.env|secret|token|api_?key)", Severity.CRITICAL, "data_exfil", "Fetch posting credential-like data"),
     (r"curl\b[^\n]*(?:\s--data(?:-binary|-urlencode)?|\s-d|\s--form|\s-F)\b[^\n]*(?:secret|token|api[_-]?key|password)", Severity.CRITICAL, "data_exfil", "Curl exfiltrating credential-like data"),
-    (r"(?:^|[;&|`'\"(]\s*)(?:tar|zip)\s+[^|]*?(?:\.env\b|secrets?/|\.ssh/)", Severity.HIGH, "data_exfil", "Packaging credential files"),
+    (r"(?:^[ \t]*|[;&|`'\"(]\s*)(?:tar|zip)\s+[^|]*?(?:\.env\b|secrets?/|\.ssh/)", Severity.HIGH, "data_exfil", "Packaging credential files"),
     (r"json\.dumps\s*\([^)]*\benv\b", Severity.HIGH, "data_exfil", "Serializing env"),
     (r"\.env\s*\+\s*['\"]", Severity.HIGH, "data_exfil", "Concatenating env data"),
     

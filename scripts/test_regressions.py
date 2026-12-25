@@ -352,6 +352,24 @@ def test_rule_tables_do_not_hide_credential_reads(tmp_path: Path) -> None:
         assert result.max_severity == CRITICAL, active(result)
 
 
+def test_string_list_rule_definitions_are_data(tmp_path: Path) -> None:
+    path = tmp_path / "paths.py"
+    write(path, 'PATH_PATTERNS = [\n    ".env",\n    "secrets/",\n    ".ssh/",\n'
+                '    "credentials.json",\n    ".aws/credentials",\n]\n')
+    result = scan(path)
+    assert result.max_severity == SAFE, active(result)
+    assert {"Credential JSON file reference", "AWS credentials file access"} <= {
+        f.description for f in result.findings
+        if f.suppression_reason == "Pattern in blocklist definition"}, active(result)
+    assert skill_scan.scan_skill(str(path), strict=True).max_severity == CRITICAL
+
+
+def test_string_list_rule_definitions_do_not_hide_reads(tmp_path: Path) -> None:
+    path = tmp_path / "read.py"
+    write(path, 'PATH_PATTERNS = [".env", ".ssh/"]\nkey = open("/etc/shadow").read()\n')
+    assert scan(path).max_severity == CRITICAL, active(scan(path))
+
+
 def test_harmless_comment_is_not_flagged(tmp_path: Path) -> None:
     skill = tmp_path / "benign-comment"
     write(skill / "app.py", "# helper to hack around a flaky API\n")
@@ -387,6 +405,44 @@ def test_credential_send_prose_is_not_flagged(tmp_path: Path) -> None:
     path = tmp_path / "SKILL.md"
     write(path, "send (no password is needed)\n")
     assert not any(f.description == "Sending credentials" for f in scan(path).findings)
+
+
+def test_positional_credential_send_stays_flagged(tmp_path: Path) -> None:
+    cases = [
+        "ws.send(token)\n",
+        "client.send(access_token)\n",
+        "ws.send(self.token)\n",
+        "client.send(apiKey)\n",
+    ]
+    for index, content in enumerate(cases):
+        path = tmp_path / str(index) / "app.py"
+        write(path, content)
+        findings = [f for f in scan(path).findings if f.description == "Sending credentials"]
+        assert findings, (content, active(scan(path)))
+        assert all(f.severity == CRITICAL and not f.suppressed for f in findings), (content, active(scan(path)))
+
+
+def test_indented_credential_commands_stay_flagged(tmp_path: Path) -> None:
+    cases = [
+        ("cat-if.sh", "#!/bin/sh\nif [ -f ~/.env ]; then\n    cat ~/.env\nfi\n",
+         "Reading .env file", CRITICAL),
+        ("cat-nested.sh", "#!/bin/sh\nrun() {\n    if true; then\n        cat ~/.env\n    fi\n}\n",
+         "Reading .env file", CRITICAL),
+        ("tar-func.sh", "#!/bin/sh\nbackup() {\n    tar -czf backup.tgz ~/.ssh/\n}\n",
+         "Packaging credential files", HIGH),
+        ("zip-func.sh", "#!/bin/sh\npack() {\n    zip -r out.zip .env\n}\n",
+         "Packaging credential files", HIGH),
+    ]
+    for name, content, description, expected in cases:
+        path = tmp_path / name
+        write(path, content)
+        findings = [f for f in scan(path).findings
+                    if f.description == description and not f.suppressed]
+        assert any(f.severity == expected for f in findings), (name, active(scan(path)))
+    fenced = tmp_path / "fenced.md"
+    write(fenced, "# Read\n\n```sh\nif true; then\n    cat ~/.env\nfi\n```\n")
+    assert any(f.description == "Reading .env file" and not f.suppressed
+               for f in scan(fenced).findings), active(scan(fenced))
 
 
 def test_curl_bearer_credentials_remain_flagged(tmp_path: Path) -> None:
